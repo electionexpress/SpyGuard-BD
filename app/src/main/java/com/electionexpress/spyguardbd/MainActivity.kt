@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -92,22 +93,48 @@ private fun SpyGuardApp() {
     fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
+    fun isLocationEnabledForWifiScan(): Boolean = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            context.getSystemService(Context.LOCATION_SERVICE).let { it as LocationManager }.isLocationEnabled
+        } else {
+            val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            manager.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    @SuppressLint("MissingPermission")
+    fun refreshWifiResults(): Int {
+        val results = wifi.scanResults.sortedByDescending { it.level }.take(30)
+        val nowMicros = android.os.SystemClock.elapsedRealtimeNanos() / 1_000L
+        wifiNetworks = results.map { result ->
+            val name = result.SSID.takeIf { it.isNotBlank() } ?: "নামহীন নেটওয়ার্ক"
+            val ageSeconds = ((nowMicros - result.timestamp).coerceAtLeast(0L) / 1_000_000L)
+            "$name • ${result.frequency} MHz • ${result.level} dBm • ${ageSeconds}s পুরোনো • BSSID ${result.BSSID}"
+        }
+        return results.size
+    }
+
     val wifiReceiver = remember {
         object : BroadcastReceiver() {
             @SuppressLint("MissingPermission")
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                    try {
-                        wifiNetworks = wifi.scanResults
-                            .sortedByDescending { it.level }
-                            .take(30)
-                            .map { result ->
-                                val name = result.SSID.ifBlank { "নামহীন নেটওয়ার্ক" }
-                                "$name • ${result.frequency} MHz • ${result.level} dBm • BSSID ${result.BSSID}"
-                            }
-                        wifiState = if (wifiNetworks.isEmpty()) "কোনো ফল পাওয়া যায়নি; Location চালু আছে কি না দেখুন" else "${wifiNetworks.size}টি দৃশ্যমান Wi-Fi নেটওয়ার্ক পাওয়া গেছে"
-                    } catch (_: SecurityException) {
-                        wifiState = "অনুমতি নেই — Location permission দিন"
+                try {
+                    val resultsUpdated = intent?.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false) == true
+                    val count = refreshWifiResults()
+                    wifiState = when {
+                        resultsUpdated && count > 0 -> "নতুন scan সম্পন্ন — ${count}টি দৃশ্যমান Wi-Fi access point পাওয়া গেছে"
+                        resultsUpdated -> "নতুন scan সম্পন্ন, কিন্তু Android কোনো access point দেয়নি"
+                        count > 0 -> "Android নতুন scan result দেয়নি; ${count}টি cached ফল দেখানো হচ্ছে"
+                        else -> "নতুন scan result নেই। Wi-Fi ও Location চালু আছে কি না দেখুন"
                     }
+                } catch (_: SecurityException) {
+                    wifiState = "অনুমতি নেই — Location permission দিন"
+                } catch (_: Exception) {
+                    wifiState = "Wi-Fi ফল পড়া যায়নি; আবার চেষ্টা করুন"
+                }
             }
         }
     }
@@ -205,11 +232,23 @@ private fun SpyGuardApp() {
                         Button(onClick = {
                             if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
                                 permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION))
+                            } else if (!wifi.isWifiEnabled) {
+                                wifiState = "Wi-Fi বন্ধ আছে — ফোনের Wi-Fi চালু করে আবার স্ক্যান করুন"
+                            } else if (!isLocationEnabledForWifiScan()) {
+                                wifiState = "Android-এর Wi-Fi scan result পেতে Location service চালু করতে হবে"
                             } else {
                                 try {
-                                    wifiState = if (wifi.startScan()) "স্ক্যান চলছে…" else "Android স্ক্যান সীমিত করেছে; কিছুক্ষণ পর আবার চেষ্টা করুন"
+                                    val accepted = wifi.startScan()
+                                    val cachedCount = refreshWifiResults()
+                                    wifiState = when {
+                                        accepted -> "স্ক্যানের অনুরোধ পাঠানো হয়েছে — ফল এলে তালিকা আপডেট হবে"
+                                        cachedCount > 0 -> "Android scan request সীমিত/থ্রটল করেছে; আপাতত ${cachedCount}টি cached ফল দেখানো হচ্ছে"
+                                        else -> "Android scan request গ্রহণ করেনি; কিছুক্ষণ পর আবার চেষ্টা করুন"
+                                    }
                                 } catch (_: SecurityException) {
-                                    wifiState = "অনুমতি নেই"
+                                    wifiState = "Wi-Fi scan permission নেই — Location permission যাচাই করুন"
+                                } catch (_: Exception) {
+                                    wifiState = "Wi-Fi scan শুরু করা যায়নি; Wi-Fi ও Location settings যাচাই করুন"
                                 }
                             }
                         }, modifier = Modifier.fillMaxWidth()) { Text("Wi-Fi স্ক্যান শুরু") }
